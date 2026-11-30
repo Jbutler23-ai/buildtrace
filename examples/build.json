@@ -1,0 +1,8 @@
+{
+  "tasks": [
+    {"name": "package", "needs": ["textures", "geometry"]},
+    {"name": "textures", "needs": ["source"]},
+    {"name": "geometry", "needs": ["source"]},
+    {"name": "source"}
+  ]
+}

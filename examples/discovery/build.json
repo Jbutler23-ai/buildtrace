@@ -1,0 +1,19 @@
+{
+  "tasks": [
+    {
+      "name": "choose",
+      "inputs": ["choose.py", "selection.txt"],
+      "discover": ["parts/blue.txt", "parts/green.txt", "override.txt"],
+      "outputs": ["selected.txt"],
+      "env": {"REPORT_PREFIX": "Parts"},
+      "command": ["{python}", "{input:choose.py}", "{inputs}", "{input:selection.txt}", "{output:selected.txt}", "{depfile}"]
+    },
+    {
+      "name": "package",
+      "needs": ["choose"],
+      "inputs": ["package.py"],
+      "outputs": ["report.txt"],
+      "command": ["{python}", "{input:package.py}", "{dep:choose:selected.txt}", "{output:report.txt}"]
+    }
+  ]
+}

@@ -38,6 +38,8 @@ The `command` field is an argv list. Buildtrace does not invoke a shell. These p
 | --- | --- |
 | `{python}` | The Python interpreter running Buildtrace |
 | `{input:path}` | A private copy of a declared input |
+| `{inputs}` | The task-local directory holding declared inputs and present discovery candidates |
+| `{depfile}` | Where a task with discovery candidates must write its JSON dependency report |
 | `{dep:task:path}` | A copy of a declared dependency's output |
 | `{output:path}` | The staged destination for a declared output |
 
@@ -47,6 +49,22 @@ The command runs in its own staging directory. Standard input is closed. Standar
 
 The default timeout is 60 seconds per command. `--timeout SECONDS` changes it. Exit codes are `0` for a completed CLI operation, `2` for invalid input or a failed build, and `130` for a keyboard interruption. A `status` command that reports `complete: false` still exits `0`; inspect its JSON result.
 
+## Choosing input files during execution
+
+An optional `discover` list names up to 4,096 candidate file paths. Unlike `inputs`, these files may be absent. Candidates and declared inputs must not overlap, differ only by case or contain one another. Directories and links are not valid candidate files.
+
+When a task runs, Buildtrace copies every present candidate into `{inputs}`. The task reads those copies and writes a report at `{depfile}` before exiting successfully. The report has exactly two lists, for example:
+
+```json
+{"reads": ["parts/blue.txt"], "missing": ["override.txt"]}
+```
+
+Report paths are relative to the project, using the exact spelling in `discover`. The lists cover only candidates; ordinary declared inputs are already tracked. A path must not appear twice or in both lists. The report must agree with the copied snapshot, contain no unknown paths or fields, and fit within 1 MiB. A missing, malformed or inconsistent report fails the build. An empty pair of lists is allowed when the result does not depend on any candidate.
+
+The fingerprint includes the candidate list and the observed contents or absence. Subsequent cache checks inspect only the previously reported candidates, along with declared inputs, task definitions, dependencies, tools and environment. An unused candidate changing does not itself invalidate a result. Changing the candidate list does. If a declared selector switches to another candidate, the task runs again and replaces its old observations with its new ones.
+
+Before publication, the runner checks observed source files and absences again, including those from reused results. It also checks that declared inputs, observed candidate copies and copied dependency outputs were not changed by a command. A report is a contract with a trusted program, not automatic filesystem tracing. Programs must report every relevant observation and must not depend on untracked timestamps, directory listings, randomness or host state. See `examples/discovery` for a working two-step build.
+
 ## Environment
 
 Commands receive `PATH`, fixed locale/timezone and Python settings, plus the Windows system variables needed to launch tools where present. Other host environment variables are not inherited. Optional `env` entries are string values and become part of the task fingerprint.
@@ -55,7 +73,7 @@ Buildtrace supplies task-local temporary and home folders through `TMP`, `TEMP`,
 
 ## Publication and reuse
 
-For each task, Buildtrace hashes the command, declared environment, executable, file contents, output names and dependency output checksums. A stored result is reusable only when that fingerprint matches and every stored output still has its recorded contents. File modification times do not determine reuse.
+For each task, Buildtrace hashes the command, declared environment, executable, file contents, discovery observations, output names and dependency output checksums. A stored result is reusable only when that fingerprint matches and every stored output still has its recorded contents. File modification times do not determine reuse.
 
 Each newly built output set is moved into a new version directory. Nothing becomes the current build until all tasks succeed. The runner then checks source contents, the manifest, executable identities and result files again. One atomic state-file replacement selects all current task versions together. A command failure or failed replacement leaves the previous state file unchanged. New versions from a failed attempt may remain as unused files.
 
@@ -64,3 +82,5 @@ Each newly built output set is moved into a new version directory. Nothing becom
 `--force` runs every task with the same input-copy and publication rules. Comparing its results with incremental builds is useful, but it is not an independent implementation of the executor. The demo also checks the final text against an explicit expected answer.
 
 The `.buildtrace` directory holds the state file, writer lock, versions and staging work. It is disposable only when no build or reader needs it. Do not share the directory between different project roots. Keep it out of repository uploads and source control.
+
+State schema 2 stores each result's observed paths with a SHA-256 digest for a read or `null` for an absence check. Schema 1 remains readable for access to old published output. Its results rebuild once before being reused under the new fingerprint format. Malformed stored state is rejected rather than silently discarded.

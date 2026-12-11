@@ -30,6 +30,7 @@ class Task:
     outputs: tuple[str, ...]
     command: tuple[str, ...]
     env: dict[str, str]
+    discover: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,8 @@ _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _VERSION = re.compile(r"[0-9a-f]{32}\Z")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _RESERVED_ENV = {"TMP", "TEMP", "TMPDIR", "HOME"}
+_MAX_CANDIDATES = 4096
+_MAX_DEPFILE_BYTES = 1024 * 1024
 
 
 def _json_bytes(value: object) -> bytes:
@@ -104,8 +107,8 @@ def _list_paths(value: object, field: str, *, nonempty: bool = False) -> tuple[s
 
 
 def _token(argument: str) -> tuple[str, ...] | None:
-    if argument == "{python}":
-        return ("python",)
+    if argument in {"{python}", "{inputs}", "{depfile}"}:
+        return (argument[1:-1],)
     if argument.startswith("{") and argument.endswith("}"):
         pieces = argument[1:-1].split(":")
         if len(pieces) == 2 and pieces[0] in {"input", "output"}:
@@ -130,7 +133,7 @@ def load_project(manifest: Path | str) -> Project:
     tasks: dict[str, Task] = {}
     output_owners: dict[str, str] = {}
     for item in data["tasks"]:
-        if not isinstance(item, dict) or set(item) - {"name", "needs", "inputs", "outputs", "command", "env"}:
+        if not isinstance(item, dict) or set(item) - {"name", "needs", "inputs", "outputs", "command", "env", "discover"}:
             raise BuildError("Unknown task fields")
         name = item.get("name")
         if not isinstance(name, str) or not _NAME.fullmatch(name):
@@ -141,6 +144,16 @@ def load_project(manifest: Path | str) -> Project:
         if not isinstance(needs, list) or any(not isinstance(x, str) for x in needs):
             raise BuildError(f"Dependencies for {name!r} must be a list of names")
         inputs = _list_paths(item.get("inputs", []), f"inputs for {name}")
+        discover = _list_paths(item.get("discover", []), f"discover for {name}")
+        if len(discover) > _MAX_CANDIDATES:
+            raise BuildError(f"At most {_MAX_CANDIDATES} discovery candidates are allowed per task")
+        all_inputs = [path.casefold() for path in (*inputs, *discover)]
+        input_names = set(all_inputs)
+        if len(input_names) != len(all_inputs):
+            raise BuildError("Input and discovery paths cannot overlap or contain one another")
+        for path in all_inputs:
+            if any(str(parent) in input_names for parent in PurePosixPath(path).parents if str(parent) != "."):
+                raise BuildError("Input and discovery paths cannot overlap or contain one another")
         outputs = _list_paths(item.get("outputs"), f"outputs for {name}", nonempty=True)
         command = item.get("command")
         if not isinstance(command, list) or not command or any(not isinstance(x, str) or "\0" in x for x in command) or not command[0]:
@@ -158,13 +171,15 @@ def load_project(manifest: Path | str) -> Project:
                 if key == existing or key.startswith(existing + "/") or existing.startswith(key + "/"):
                     raise BuildError(f"Output {output!r} conflicts with an output owned by {owner!r}")
             output_owners[key] = name
-        tasks[name] = Task(name, tuple(needs), inputs, outputs, tuple(command), dict(env))
+        tasks[name] = Task(name, tuple(needs), inputs, outputs, tuple(command), dict(env), discover)
     order = plan({"tasks": [{"name": t.name, "needs": list(t.needs)} for t in tasks.values()]})
     for task in tasks.values():
         for argument in task.command:
             token = _token(argument)
             if token is None or token[0] == "python":
                 continue
+            if token[0] == "depfile" and not task.discover:
+                raise BuildError("The {depfile} placeholder requires discovery candidates")
             if token[0] == "input" and token[1] not in task.inputs:
                 raise BuildError(f"Task {task.name!r} uses an undeclared input {token[1]!r}")
             if token[0] == "output" and token[1] not in task.outputs:
@@ -188,12 +203,13 @@ def _store(root: Path, *, create: bool = False) -> Path:
 def _load_state(store: Path) -> dict:
     path = _safe_path(store, "state.json")
     if not path.exists():
-        return {"schema": 1, "tasks": {}}
+        return {"schema": 2, "tasks": {}}
     state = json.loads(path.read_bytes())
-    if not isinstance(state, dict) or set(state) != {"schema", "tasks"} or state["schema"] != 1 or not isinstance(state["tasks"], dict):
+    if not isinstance(state, dict) or set(state) != {"schema", "tasks"} or type(state["schema"]) is not int or state["schema"] not in {1, 2} or not isinstance(state["tasks"], dict):
         raise BuildError("Invalid stored build state")
     for name, result in state["tasks"].items():
-        if not isinstance(name, str) or not _NAME.fullmatch(name) or not isinstance(result, dict) or set(result) != {"fingerprint", "version", "outputs"}:
+        fields = {"fingerprint", "version", "outputs"} | ({"observed"} if state["schema"] == 2 else set())
+        if not isinstance(name, str) or not _NAME.fullmatch(name) or not isinstance(result, dict) or set(result) != fields:
             raise BuildError("Invalid stored task result")
         if not isinstance(result["fingerprint"], str) or not _DIGEST.fullmatch(result["fingerprint"]) or not isinstance(result["version"], str) or not _VERSION.fullmatch(result["version"]):
             raise BuildError("Invalid stored result identity")
@@ -203,6 +219,12 @@ def _load_state(store: Path) -> dict:
             _relative_path(output)
             if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
                 raise BuildError("Invalid stored output checksum")
+        observed = result.get("observed", {})
+        if not isinstance(observed, dict) or len(observed) > _MAX_CANDIDATES:
+            raise BuildError("Invalid stored observations")
+        _list_paths(list(observed), "stored observations")
+        if any(digest is not None and (not isinstance(digest, str) or not _DIGEST.fullmatch(digest)) for digest in observed.values()):
+            raise BuildError("Invalid stored observation checksum")
     return state
 
 
@@ -243,6 +265,27 @@ def _source_hashes(project: Project) -> dict[str, str]:
     return result
 
 
+def _optional_hash(root: Path, name: str) -> str | None:
+    path = _safe_path(root, name)
+    if not path.exists():
+        # A file in place of a parent directory is not a missing candidate.
+        for parent in path.parents:
+            if parent == root:
+                break
+            if parent.exists() and not parent.is_dir():
+                raise BuildError(f"Discovery candidate has a non-directory parent: {name}")
+        return None
+    if not path.is_file():
+        raise BuildError(f"Discovery candidate is not a regular file: {name}")
+    return _digest_file(path)
+
+
+def _current_observations(project: Project, task: Task, previous: dict | None) -> dict[str, str | None]:
+    # Unknown old paths cannot authorize reads after a manifest changes.
+    return {name: _optional_hash(project.root, name)
+            for name in sorted((previous or {}).get("observed", {})) if name in task.discover}
+
+
 def _base_environment(task: Task) -> dict[str, str]:
     environment = {"PATH": os.environ.get("PATH", os.defpath), "LANG": "C", "LC_ALL": "C", "TZ": "UTC", "PYTHONHASHSEED": "0", "PYTHONDONTWRITEBYTECODE": "1"}
     for name in ("SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"):
@@ -266,13 +309,15 @@ def _tool(task: Task, environment: dict[str, str]) -> tuple[str, dict[str, str]]
     return str(path), {"path": str(path), "sha256": _digest_file(path), "python": sys.version if first == "{python}" else ""}
 
 
-def _fingerprint(task: Task, sources: dict[str, str], dependencies: dict, tool: dict, environment: dict) -> str:
+def _fingerprint(task: Task, sources: dict[str, str], dependencies: dict, tool: dict, environment: dict, observed: dict | None = None) -> str:
     return _digest_bytes(_json_bytes({
-        "format": 1,
+        "format": 2,
         "name": task.name,
         "command": task.command,
         "outputs": sorted(task.outputs),
         "inputs": {name: sources[name] for name in sorted(task.inputs)},
+        "discover": sorted(task.discover),
+        "observed": observed or {},
         "needs": {name: dependencies[name]["outputs"] for name in sorted(task.needs)},
         "tool": tool,
         "environment": environment,
@@ -309,15 +354,61 @@ def _output_hashes(directory: Path, expected: tuple[str, ...]) -> dict[str, str]
     return {name: _digest_file(_safe_path(directory, name)) for name in sorted(expected)}
 
 
-def _execute(project: Project, store: Path, task: Task, sources: dict, results: dict, executable: str, environment: dict, fingerprint: str, timeout: float) -> dict:
+def _discovery_report(stage: Path, task: Task, candidates: dict[str, str | None]) -> dict[str, str | None]:
+    if not task.discover:
+        return {}
+    path = _safe_path(stage, "depfile.json")
+    if not path.is_file():
+        raise BuildError(f"Task {task.name!r} did not write a regular dependency report")
+    with path.open("rb") as stream:
+        raw = stream.read(_MAX_DEPFILE_BYTES + 1)
+    if len(raw) > _MAX_DEPFILE_BYTES:
+        raise BuildError("Dependency report exceeds 1 MiB")
+
+    def unique_keys(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise BuildError("Dependency report contains duplicate keys")
+            value[key] = item
+        return value
+
+    try:
+        report = json.loads(raw, object_pairs_hook=unique_keys)
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise BuildError(f"Invalid dependency report for {task.name!r}: {exc}") from exc
+    if not isinstance(report, dict) or set(report) != {"reads", "missing"}:
+        raise BuildError("Dependency report must contain only reads and missing lists")
+    reads = _list_paths(report["reads"], "dependency report reads")
+    missing = _list_paths(report["missing"], "dependency report missing")
+    all_names = reads + missing
+    if len(all_names) > _MAX_CANDIDATES or len({name.casefold() for name in all_names}) != len(all_names):
+        raise BuildError("Dependency report repeats a path or exceeds the candidate limit")
+    if any(name not in candidates for name in all_names):
+        raise BuildError("Dependency report names a path outside the declared discovery candidates")
+    if any(candidates[name] is None for name in reads) or any(candidates[name] is not None for name in missing):
+        raise BuildError("Dependency report disagrees with the input snapshot")
+    observed = {name: candidates[name] for name in sorted(all_names)}
+    for name, expected in observed.items():
+        if _optional_hash(stage / "inputs", name) != expected:
+            raise BuildError("A discovered input copy changed during task execution")
+    return observed
+
+
+def _execute(project: Project, store: Path, task: Task, sources: dict, results: dict, executable: str, environment: dict, tool: dict, timeout: float) -> dict:
     version = uuid.uuid4().hex
     stage = _safe_path(store, f"staging/{version}")
     stage.mkdir()
     output_directory = stage / "outputs"
     output_directory.mkdir()
     try:
+        (stage / "inputs").mkdir()
         for name in task.inputs:
             _copy_checked(_safe_path(project.root, name), _safe_path(stage, f"inputs/{name}"), sources[name])
+        candidates = {name: _optional_hash(project.root, name) for name in task.discover}
+        for name, digest in candidates.items():
+            if digest is not None:
+                _copy_checked(_safe_path(project.root, name), _safe_path(stage, f"inputs/{name}"), digest)
         for dependency in task.needs:
             result = results[dependency]
             for name, digest in result["outputs"].items():
@@ -331,6 +422,10 @@ def _execute(project: Project, store: Path, task: Task, sources: dict, results: 
                 command.append(argument)
             elif token[0] == "python":
                 command.append(sys.executable)
+            elif token[0] == "inputs":
+                command.append(str(stage / "inputs"))
+            elif token[0] == "depfile":
+                command.append(str(stage / "depfile.json"))
             elif token[0] == "input":
                 command.append(str(_safe_path(stage, f"inputs/{token[1]}")))
             elif token[0] == "output":
@@ -338,6 +433,7 @@ def _execute(project: Project, store: Path, task: Task, sources: dict, results: 
             else:
                 command.append(str(_safe_path(stage, f"deps/{token[1]}/{token[2]}")))
         command[0] = executable
+        fingerprint_environment = environment
         environment = dict(environment)
         for directory in ("tmp", "home"):
             (stage / directory).mkdir()
@@ -350,10 +446,19 @@ def _execute(project: Project, store: Path, task: Task, sources: dict, results: 
         if completed.returncode:
             detail = _tail(stage / "stderr.log") or _tail(stage / "stdout.log")
             raise BuildError(f"Task {task.name!r} exited with {completed.returncode}" + (f": {detail}" if detail else ""))
+        observed = _discovery_report(stage, task, candidates)
+        for name in task.inputs:
+            if _optional_hash(stage / "inputs", name) != sources[name]:
+                raise BuildError("A declared input copy changed during task execution")
+        for dependency in task.needs:
+            for name, digest in results[dependency]["outputs"].items():
+                if _optional_hash(stage / "deps" / dependency, name) != digest:
+                    raise BuildError("A dependency output copy changed during task execution")
+        fingerprint = _fingerprint(task, sources, results, tool, fingerprint_environment, observed)
         hashes = _output_hashes(output_directory, task.outputs)
         destination = _safe_path(store, f"versions/{version}")
         os.replace(output_directory, destination)
-        return {"fingerprint": fingerprint, "version": version, "outputs": hashes}
+        return {"fingerprint": fingerprint, "version": version, "outputs": hashes, "observed": observed}
     finally:
         staging_root = (store / "staging").resolve()
         if stage.resolve().parent != staging_root:
@@ -389,18 +494,23 @@ def run_build(manifest: Path | str, *, force: bool = False, timeout: float = 60)
             environment = _base_environment(task)
             executable, tool = _tool(task, environment)
             tool_identities[name] = (tool, environment)
-            fingerprint = _fingerprint(task, sources, results, tool, environment)
             previous = old["tasks"].get(name)
-            valid = previous is not None and previous["fingerprint"] == fingerprint and set(previous["outputs"]) == set(task.outputs) and _verify_result(store, previous)
+            observed = _current_observations(project, task, previous)
+            fingerprint = _fingerprint(task, sources, results, tool, environment, observed)
+            valid = old["schema"] == 2 and previous is not None and previous["fingerprint"] == fingerprint and set(previous["outputs"]) == set(task.outputs) and _verify_result(store, previous)
             if not force and valid:
                 results[name] = previous
                 actions.append({"task": name, "action": "reused", "reason": "inputs, definition and stored outputs match"})
                 continue
-            reason = "forced" if force else "no stored result" if previous is None else "definition or inputs changed" if previous["fingerprint"] != fingerprint else "stored outputs are missing or changed"
-            results[name] = _execute(project, store, task, sources, results, executable, environment, fingerprint, timeout)
+            reason = "forced" if force else "no stored result" if previous is None else "stored format needs upgrading" if old["schema"] == 1 else "definition or inputs changed" if previous["fingerprint"] != fingerprint else "stored outputs are missing or changed"
+            results[name] = _execute(project, store, task, sources, results, executable, environment, tool, timeout)
             actions.append({"task": name, "action": "built", "reason": reason})
         if _digest_bytes(project.manifest.read_bytes()) != project.raw_digest or _source_hashes(project) != sources:
             raise BuildError("Project inputs or manifest changed during the build; previous published results are unchanged")
+        for result in results.values():
+            for name, expected in result["observed"].items():
+                if _optional_hash(project.root, name) != expected:
+                    raise BuildError("A discovered input changed during the build; previous published results are unchanged")
         for name, (original_tool, original_environment) in tool_identities.items():
             environment = _base_environment(project.tasks[name])
             _, current_tool = _tool(project.tasks[name], environment)
@@ -408,7 +518,7 @@ def run_build(manifest: Path | str, *, force: bool = False, timeout: float = 60)
                 raise BuildError("A build tool or its environment changed during the build; previous published results are unchanged")
         if any(not _verify_result(store, result) for result in results.values()):
             raise BuildError("Build output changed before publication; previous published results are unchanged")
-        state = {"schema": 1, "tasks": results}
+        state = {"schema": 2, "tasks": results}
         if state != old:
             _publish(store, state)
         return {"tasks": actions, "built": sum(action["action"] == "built" for action in actions), "reused": sum(action["action"] == "reused" for action in actions), "state": str(store / "state.json")}
@@ -427,12 +537,15 @@ def status(manifest: Path | str) -> dict:
         reason = "no stored result"
         valid = False
         if previous is not None:
-            if any(dependency not in results for dependency in task.needs):
+            if state["schema"] == 1:
+                reason = "stored format needs upgrading"
+            elif any(dependency not in results for dependency in task.needs):
                 reason = "a dependency needs rebuilding"
             else:
                 environment = _base_environment(task)
                 _, tool = _tool(task, environment)
-                fingerprint = _fingerprint(task, sources, results, tool, environment)
+                observed = _current_observations(project, task, previous)
+                fingerprint = _fingerprint(task, sources, results, tool, environment, observed)
                 if previous["fingerprint"] != fingerprint or set(previous["outputs"]) != set(task.outputs):
                     reason = "definition or inputs changed"
                 elif not _verify_result(store, previous):

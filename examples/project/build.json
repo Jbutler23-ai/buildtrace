@@ -1,0 +1,31 @@
+{
+  "tasks": [
+    {
+      "name": "catalog",
+      "inputs": ["step.py", "items.txt"],
+      "outputs": ["catalog.json"],
+      "command": ["{python}", "{input:step.py}", "catalog", "{input:items.txt}", "{output:catalog.json}"]
+    },
+    {
+      "name": "summary",
+      "needs": ["catalog"],
+      "inputs": ["step.py"],
+      "outputs": ["summary.txt"],
+      "command": ["{python}", "{input:step.py}", "summary", "{dep:catalog:catalog.json}", "{output:summary.txt}"]
+    },
+    {
+      "name": "index",
+      "needs": ["catalog"],
+      "inputs": ["step.py"],
+      "outputs": ["index.txt"],
+      "command": ["{python}", "{input:step.py}", "index", "{dep:catalog:catalog.json}", "{output:index.txt}"]
+    },
+    {
+      "name": "package",
+      "needs": ["summary", "index"],
+      "inputs": ["step.py"],
+      "outputs": ["report.txt"],
+      "command": ["{python}", "{input:step.py}", "package", "{dep:summary:summary.txt}", "{output:report.txt}", "{dep:index:index.txt}"]
+    }
+  ]
+}

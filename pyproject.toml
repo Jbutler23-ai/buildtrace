@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "buildtrace"
-version = "0.0.1"
-description = "Planning and recovery for local builds"
+version = "0.1.0"
+description = "Declared local builds with content checks and staged outputs"
 requires-python = ">=3.11"
 license = {text = "MIT"}
 dependencies = []

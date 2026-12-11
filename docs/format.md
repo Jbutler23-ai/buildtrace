@@ -81,6 +81,6 @@ Each newly built output set is moved into a new version directory. Nothing becom
 
 `--force` runs every task with the same input-copy and publication rules. Comparing its results with incremental builds is useful, but it is not an independent implementation of the executor. The demo also checks the final text against an explicit expected answer.
 
-The `.buildtrace` directory holds the state file, writer lock, versions and staging work. It is disposable only when no build or reader needs it. Do not share the directory between different project roots. Keep it out of repository uploads and source control.
+Each project root needs its own `.buildtrace` cache for its state file, writer lock, output versions and staging files. The cache is generated build data and is covered by `.gitignore`. Remove it only after all builds and readers have stopped and you no longer need its stored results.
 
 State schema 2 stores each result's observed paths with a SHA-256 digest for a read or `null` for an absence check. Schema 1 remains readable for access to old published output. Its results rebuild once before being reused under the new fingerprint format. Malformed stored state is rejected rather than silently discarded.
